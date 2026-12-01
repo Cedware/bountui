@@ -75,6 +75,14 @@ impl<R> CliClient<R> {
     where
         T: Deserialize<'a>,
     {
+        if !output.status.success() {
+            log::error!(
+                "Boundary CLI failed ({}). stderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
         match output.status.code() {
             None => Err(CliError(
                 None,

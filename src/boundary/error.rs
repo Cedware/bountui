@@ -6,7 +6,10 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("Boundary CLI 'boundary' not found in PATH. Install it or add it to PATH.")]
     CliNotFound,
-    #[error("boundary cli returned an error code: {0:?}")]
+    #[error(
+        "boundary cli returned an error status code: {}",
+        .0.map_or_else(|| "unknown".to_string(), |code| code.to_string())
+    )]
     CliError(Option<i32>, String),
     #[error("{0}: {1}")]
     ApiError(u16, String),
