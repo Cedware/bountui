@@ -271,7 +271,14 @@ where
         let args = vec!["authenticate", "-format", "json"];
         let mut command = tokio::process::Command::new(&self.bin_path);
         let configured_command = command.args(&args);
-        let output = self.command_runner.output(configured_command).await?;
+        let output = self
+            .command_runner
+            .output(configured_command)
+            .await
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => Error::CliNotFound,
+                _ => Error::Io(e),
+            })?;
         let result = self.get_result_from_output(&output);
         result.map(|auth_resp: ItemResponse<AuthenticateResponse>| auth_resp.item)
     }
@@ -297,6 +304,40 @@ mod test {
     use std::sync::Arc;
     use tokio_test::assert_ok;
     use tokio_test::io::Builder;
+
+    #[tokio::test]
+    async fn authenticate_reports_missing_boundary_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = CliClient {
+            bin_path: dir.path().join("boundary").to_string_lossy().into_owned(),
+            ..CliClient::default()
+        };
+
+        let error = client.authenticate().await.unwrap_err();
+
+        assert!(matches!(error, Error::CliNotFound), "{error}");
+        assert!(error.to_string().contains("'boundary' not found in PATH"));
+    }
+
+    #[tokio::test]
+    async fn authenticate_preserves_other_io_errors() {
+        let command_runner = MockCommandRunner::new(
+            vec![MockChild::new(
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                None,
+            )]
+            .into(),
+        );
+        let client = CliClient {
+            bin_path: "boundary".to_string(),
+            command_runner,
+            cached_version: Arc::new(tokio::sync::OnceCell::new()),
+        };
+
+        let error = client.authenticate().await.unwrap_err();
+
+        assert!(matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied));
+    }
 
     #[tokio::test]
     async fn test_get_scopes() {
