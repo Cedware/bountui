@@ -5,7 +5,7 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 pub struct Alert {
     title: String,
-    message: String
+    message: String,
 }
 
 impl Alert {
@@ -17,7 +17,7 @@ impl Alert {
 impl Widget for Alert {
     fn render(self, area: Rect, buf: &mut Buffer)
     where
-        Self: Sized
+        Self: Sized,
     {
         let vertical = Layout::vertical([Constraint::Percentage(50)]).flex(Flex::Center);
         let horizontal = Layout::horizontal([Constraint::Percentage(50)]).flex(Flex::Center);
@@ -37,7 +37,7 @@ impl Widget for Alert {
             Constraint::Length(1),
             Constraint::Length(1),
         ])
-            .areas(block.inner(area));
+        .areas(block.inner(area));
 
         let lines: Vec<Line> = self.message.lines().map(Line::raw).collect();
         let paragraph = Paragraph::new(lines)
@@ -46,7 +46,6 @@ impl Widget for Alert {
 
         let ok_buttons = Span::from("    Ok    ").bold().reversed();
         let button_paragraph = Paragraph::new(Line::from(ok_buttons)).alignment(Alignment::Center);
-
 
         Clear.render(area, buf);
         block.render(area, buf);
@@ -66,6 +65,21 @@ mod tests {
             crate::boundary::Error::CliNotFound
         );
 
+        assert_message_visible(message);
+    }
+
+    #[test]
+    fn cli_error_message_is_fully_visible() {
+        let error = crate::boundary::Error::CliError(
+            Some(1),
+            "Error looking up primary auth method ID for the global scope.".to_string(),
+        );
+        let message = format!("Authentication failed. Please try again.\nReason: {error}");
+
+        assert_message_visible(message);
+    }
+
+    fn assert_message_visible(message: String) {
         for (width, height) in [(80, 24), (100, 20), (152, 38)] {
             let area = Rect::new(0, 0, width, height);
             let mut buffer = Buffer::empty(area);

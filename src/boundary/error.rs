@@ -7,8 +7,9 @@ pub enum Error {
     #[error("Boundary CLI 'boundary' not found in PATH. Install it or add it to PATH.")]
     CliNotFound,
     #[error(
-        "boundary cli returned an error status code: {}",
-        .0.map_or_else(|| "unknown".to_string(), |code| code.to_string())
+        "boundary cli returned an error status code: {}{}",
+        .0.map_or_else(|| "unknown".to_string(), |code| code.to_string()),
+        if .1.is_empty() { String::new() } else { format!(": {}", .1) }
     )]
     CliError(Option<i32>, String),
     #[error("{0}: {1}")]
