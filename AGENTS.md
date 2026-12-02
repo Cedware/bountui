@@ -43,6 +43,19 @@ cargo test <module_path>::tests
   - `widgets/` - Reusable ratatui widgets (Alert, Toast, ConnectionResultDialog)
   - `connection_manager.rs` - Manages active Boundary connections
 
+- **`updater.rs`** - Self-update via GitHub releases; holds `current_version()`
+  (stamped at build time via the `BOUNTUI_VERSION` env var in CI, since semantic-release does not bump `Cargo.toml`).
+  Updates always run through the TUI: an update check runs on startup and offers
+  new releases via `components/update_dialog.rs` (`UpdateDialog`); it only runs for
+  release builds (`updater::is_release_build()`), so local builds stay quiet and
+  tests never hit the network. Package-managed installs stay quiet too —
+  `updater::self_update_enabled()` gates the check and is false when the binary
+  was stamped with `BOUNTUI_PACKAGE_MANAGER` at build time (the AUR `PKGBUILD`
+  sets `BOUNTUI_PACKAGE_MANAGER=pacman`) or when the binary lives in a Homebrew
+  Cellar (detected at runtime via the canonicalized `current_exe()` path, since
+  the brew formula ships the prebuilt stamped binary). The blocking download runs in
+  `tokio::task::spawn_blocking` and must stay silent (no stdout output).
+
 - **`util/`** - Utilities (clipboard access)
 
 ### Key Patterns
@@ -53,9 +66,15 @@ cargo test <module_path>::tests
 
 **Trait-based abstraction**: `ApiClient` trait abstracts the Boundary CLI, enabling mocking in tests. `BoundaryConnectionHandle` trait abstracts connection lifecycle.
 
-### Testing
+# Testing
 
 Tests use `mockall` for mocking traits. The `MockApiClient` and `MockConnectionManager` are auto-generated. Test helpers exist in `src/mock.rs`.
+
+When mocking traits is needed for new functionality, prefer hand-written mock implementations over `mockall::automock`.
+Write mock structs manually with the same trait impl.
+
+- Use `bon::Builder` for hand-written mock structs that benefit from default-valued fields.
+- Do not write tests for mock implementations; mocks are tested indirectly through the tests that use them.
 
 ## Environment
 

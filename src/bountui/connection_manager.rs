@@ -19,9 +19,17 @@ pub enum ConnectionError {
 }
 
 struct ConnectionEntry {
+    target_id: String,
     cancellation_token: CancellationToken,
     join_handle: JoinHandle<()>,
     credentials: Option<Vec<boundary::CredentialEntry>>,
+}
+
+/// An active connection that carries credentials, as seen from the target it belongs to.
+#[derive(Clone, Debug)]
+pub struct TargetConnection {
+    pub session_id: String,
+    pub credentials: Vec<boundary::CredentialEntry>,
 }
 
 #[cfg_attr(test, mockall::automock)]
@@ -30,6 +38,9 @@ pub trait ConnectionManager {
     fn shutdown(&self) -> impl Future<Output=Result<(), Vec<ConnectionError>>>;
     fn stop(&self, id: &str) -> impl Future<Output=Result<(), ConnectionError>>;
     fn get_credentials(&self) -> HashMap<String, Vec<boundary::CredentialEntry>>;
+    /// Active connections that have credentials, grouped by the target they connect to.
+    /// Connections without credentials are omitted.
+    fn connections_by_target(&self) -> HashMap<String, Vec<TargetConnection>>;
 }
 
 pub struct DefaultConnectionManager<C> {
@@ -116,7 +127,7 @@ where
         } else {
             Some(response.credentials.clone())
         };
-        self.connections.lock().unwrap().insert(response.session_id.clone(), ConnectionEntry { cancellation_token, join_handle, credentials });
+        self.connections.lock().unwrap().insert(response.session_id.clone(), ConnectionEntry { target_id: target_id.to_string(), cancellation_token, join_handle, credentials });
         Ok(response)
     }
 
@@ -157,188 +168,203 @@ where
             })
             .collect()
     }
+
+    fn connections_by_target(&self) -> HashMap<String, Vec<TargetConnection>> {
+        let mut by_target: HashMap<String, Vec<TargetConnection>> = HashMap::new();
+        for (session_id, entry) in self.connections.lock().unwrap().iter() {
+            if let Some(credentials) = entry.credentials.as_ref() {
+                by_target
+                    .entry(entry.target_id.clone())
+                    .or_default()
+                    .push(TargetConnection {
+                        session_id: session_id.clone(),
+                        credentials: credentials.clone(),
+                    });
+            }
+        }
+        by_target
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::boundary::client::{MockApiClient, MockBoundaryConnectionHandle};
-    use crate::boundary::ConnectResponse;
+    use crate::boundary;
+    use crate::boundary::{Scope, Target};
     use crate::bountui::connection_manager::{ConnectionManager, DefaultConnectionManager};
-    use crate::mock::StubError;
-    use chrono::{TimeDelta, Utc};
-    use futures::FutureExt;
-    use mockall::predicate::eq;
-    use std::future::pending;
+    use chrono::TimeDelta;
+    use std::collections::HashMap;
     use std::ops::Add;
-    use std::sync::Arc;
     use std::time::Duration;
-    use tokio::sync::Mutex;
-    use tokio_test::assert_ok;
 
-    struct SessionConfig {
-        session_id: String,
-        connection_handle: Arc<Mutex<MockBoundaryConnectionHandle>>,
-        expect_cancellation: bool,
-        life_time: TimeDelta,
+    const TARGET_ID: &str = "target-1";
+    const OTHER_TARGET_ID: &str = "target-2";
+    const SCOPE_ID: &str = "scope-1";
+
+    fn create_target(id: &str) -> Target {
+        Target {
+            id: id.to_string(),
+            name: format!("target {id}"),
+            description: format!("target {id}"),
+            type_name: "".to_string(),
+            authorized_collection_actions: Default::default(),
+            authorized_actions: vec![],
+            scope_id: SCOPE_ID.to_string(),
+            attributes: None,
+        }
     }
 
-    fn configure_connection_handle(
-        stop_result: Option<Result<(), StubError>>,
-    ) -> Arc<Mutex<MockBoundaryConnectionHandle>> {
-        let mut connection_handle = MockBoundaryConnectionHandle::new();
-        connection_handle
-            .expect_wait()
-            .times(1)
-            .returning(|| pending().boxed());
+    fn create_boundary_client_with(credentials: Vec<boundary::CredentialEntry>) -> boundary::MockClient {
+        let mut scopes = HashMap::new();
+        scopes.insert(None, vec![Scope {
+            id: SCOPE_ID.to_string(),
+            name: "scope 1".to_string(),
+            description: "scope 1".to_string(),
+            type_name: "".to_string(),
+            authorized_collection_actions: Default::default(),
+        }]);
 
-        if let Some(stop_result) = stop_result {
-            connection_handle
-                .expect_stop()
-                .times(1)
-                .return_once(|| async { stop_result }.boxed());
-        }
+        let mut targets = HashMap::new();
+        targets.insert(
+            Some(SCOPE_ID.to_string()),
+            vec![create_target(TARGET_ID), create_target(OTHER_TARGET_ID)],
+        );
 
-        Arc::new(Mutex::new(connection_handle))
+        boundary::MockClient::builder()
+            .session_lifetime(TimeDelta::hours(8))
+            .scopes(scopes)
+            .targets(targets)
+            .credentials(credentials)
+            .build()
     }
 
-    fn configure_boundary_client(
-        sessions: Vec<SessionConfig>,
-    ) -> MockApiClient {
-        let mut boundary_client = MockApiClient::new();
+    fn create_boundary_client() -> boundary::MockClient {
+        create_boundary_client_with(vec![])
+    }
 
-        for session_config in sessions {
-            let session_id = session_config.session_id.clone();
-            let connection_handle = session_config.connection_handle;
-            boundary_client
-                .expect_connect()
-                .times(1)
-                .return_once(move |_, _| {
-                    let connect_response = ConnectResponse {
-                        session_id,
-                        credentials: vec![],
-                        expiration: Utc::now().add(session_config.life_time),
-                    };
-                    Ok((connect_response, connection_handle))
-                });
-
-            if session_config.expect_cancellation {
-                boundary_client
-                    .expect_cancel_session()
-                    .times(1)
-                    .with(eq(session_config.session_id))
-                    .return_once(|_| Ok(()));
-            }
-        }
-
-
-        boundary_client
+    fn create_boundary_client_with_credentials() -> boundary::MockClient {
+        create_boundary_client_with(vec![boundary::CredentialEntry {
+            credential: boundary::Credential {
+                username: "user1".to_string(),
+                password: "pass1".to_string(),
+            },
+            credential_source: boundary::CredentialSource {
+                name: "test-source".to_string(),
+            },
+        }])
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_connection_is_closed_after_sessions_is_expired() {
-        let session_id = "session-id";
-        let connection_handle_stop_result = Ok(());
-        let connection_handle_1 = configure_connection_handle(Some(connection_handle_stop_result));
-        let session_config = SessionConfig {
-            session_id: session_id.to_string(),
-            expect_cancellation: false,
-            life_time: TimeDelta::hours(8),
-            connection_handle: connection_handle_1.clone(),
-        };
-
-        let boundary_client =
-            configure_boundary_client(vec![session_config]);
-        let sut = DefaultConnectionManager::new(boundary_client);
-        sut.connect("target_id", 8080).await.unwrap();
+        let boundary_client = create_boundary_client();
+        let sut = DefaultConnectionManager::new(boundary_client.clone());
+        let connect_response = sut.connect(TARGET_ID, 8080).await.unwrap();
         tokio::time::sleep(TimeDelta::hours(8).add(TimeDelta::minutes(1)).to_std().unwrap()).await;
-        connection_handle_1.lock().await.checkpoint();
+        let connection_handle = boundary_client.get_connection_handle(&connect_response.session_id).await.unwrap();
+        assert!(connection_handle.is_stopped(), "The connection handle should be stopped after the session is expired");
+
     }
+
 
     #[tokio::test(start_paused = true)]
     async fn test_connection_is_not_closed_before_session_is_expired() {
-        let session_id = "session-id";
-        let connection_handle_stop_result = None;
-        let connection_handle = configure_connection_handle(connection_handle_stop_result);
-        let session_config = SessionConfig {
-            session_id: session_id.to_string(),
-            expect_cancellation: false,
-            life_time: TimeDelta::seconds(10),
-            connection_handle: connection_handle.clone(),
-        };
-        let boundary_client =
-            configure_boundary_client(vec![session_config]);
-        let sut = DefaultConnectionManager::new(boundary_client);
-        sut.connect("target_id", 8080).await.unwrap();
+        let boundary_client = create_boundary_client();
+        let sut = DefaultConnectionManager::new(boundary_client.clone());
+        let connect_response = sut.connect(TARGET_ID, 8080).await.unwrap();
         tokio::time::sleep(Duration::from_secs(5)).await;
-        connection_handle.lock().await.checkpoint();
+        let connection_handle = boundary_client.get_connection_handle(&connect_response.session_id).await.unwrap();
+        assert!(!connection_handle.is_stopped(), "The connection handle should not be stopped before the session is expired");
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_stop_session() {
-        let session_id = "session-id";
-        let connection_handle_stop_result = Some(Ok(()));
-        let connection_handle = configure_connection_handle(connection_handle_stop_result);
-        let session_config = SessionConfig {
-            session_id: session_id.to_string(),
-            expect_cancellation: true,
-            life_time: TimeDelta::hours(8),
-            connection_handle: connection_handle.clone(),
-        };
-        let boundary_client = configure_boundary_client(vec![session_config]);
-        let sut = DefaultConnectionManager::new(boundary_client);
+        let boundary_client = create_boundary_client();
+        let sut = DefaultConnectionManager::new(boundary_client.clone());
         let resp = sut
-            .connect("target_id", 8080)
+            .connect(TARGET_ID, 8080)
             .await
             .expect("Should be able to connect to target");
         tokio::time::sleep(Duration::from_secs(5)).await;
         sut.stop(&resp.session_id)
             .await
             .expect("Should be able to stop session");
-        connection_handle.lock().await.checkpoint();
+        let connection_handle = boundary_client.get_connection_handle(&resp.session_id).await.expect("Should be able to get connection handle");
+        assert!(connection_handle.is_stopped(), "The connection handle should stopped");
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_shutdown() {
-        let connection_handle_1_stop_result = Some(Ok(()));
-        let connection_handle_1 = configure_connection_handle(connection_handle_1_stop_result);
-        let session_1_config = SessionConfig {
-            session_id: "session_id_1".to_string(),
-            expect_cancellation: true,
-            life_time: TimeDelta::hours(8),
-            connection_handle: connection_handle_1.clone(),
-        };
+        let boundary_client = create_boundary_client();
+        let sut = DefaultConnectionManager::new(boundary_client.clone());
 
-        let connection_handle_2_stop_result = Some(Ok(()));
-        let connection_handle_2 = configure_connection_handle(connection_handle_2_stop_result);
-        let session_2_config = SessionConfig {
-            session_id: "session_id_2".to_string(),
-            expect_cancellation: true,
-            life_time: TimeDelta::hours(8),
-            connection_handle: connection_handle_2.clone(),
-        };
-
-        let connection_handle_3_stop_result = Some(Ok(()));
-        let connection_handle_3 = configure_connection_handle(connection_handle_3_stop_result);
-        let session_3_config = SessionConfig {
-            session_id: "session_id_3".to_string(),
-            expect_cancellation: true,
-            life_time: TimeDelta::hours(8),
-            connection_handle: connection_handle_3.clone(),
-        };
-
-        let boundary_client = configure_boundary_client(vec![
-            session_1_config,
-            session_2_config,
-            session_3_config]
-        );
-        let sut = DefaultConnectionManager::new(boundary_client);
-        sut.connect("target_id_1", 8081).await.unwrap();
-        sut.connect("target_id_2", 8082).await.unwrap();
-        sut.connect("target_id_3", 8083).await.unwrap();
+        let connect_response_1 = sut.connect(TARGET_ID, 8080).await.expect("Should be able to connect to target");
+        let connect_response_2 = sut.connect(TARGET_ID, 8081).await.expect("Should be able to connect to target");
+        let connect_response_3 = sut.connect(TARGET_ID, 8082).await.expect("Should be able to connect to target");
 
         tokio::time::sleep(Duration::from_secs(5)).await;
-        let result = sut.shutdown().await;
+        sut.shutdown().await.expect("Shutdown should succeed");
 
-        assert_ok!(result, "The result should be Ok");
+        let connection_handle_1 = boundary_client.get_connection_handle(&connect_response_1.session_id).await.expect("Should be able to get connection handle");
+        let connection_handle_2 = boundary_client.get_connection_handle(&connect_response_2.session_id).await.expect("Should be able to get connection handle");
+        let connection_handle_3 = boundary_client.get_connection_handle(&connect_response_3.session_id).await.expect("Should be able to get connection handle");
+
+        assert!(connection_handle_1.is_stopped(), "The connection handle should stopped");
+        assert!(connection_handle_2.is_stopped(), "The connection handle should stop");
+        assert!(connection_handle_3.is_stopped(), "The connection handle should stop");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_connections_by_target_groups_by_target() {
+        let sut = DefaultConnectionManager::new(create_boundary_client_with_credentials());
+
+        let first = sut.connect(TARGET_ID, 8080).await.unwrap();
+        let second = sut.connect(TARGET_ID, 8081).await.unwrap();
+        let other = sut.connect(OTHER_TARGET_ID, 8082).await.unwrap();
+
+        let by_target = sut.connections_by_target();
+
+        assert_eq!(by_target.len(), 2, "Both targets should be present");
+
+        let mut session_ids: Vec<_> = by_target[TARGET_ID]
+            .iter()
+            .map(|c| c.session_id.clone())
+            .collect();
+        session_ids.sort();
+        let mut expected = vec![first.session_id, second.session_id];
+        expected.sort();
+        assert_eq!(session_ids, expected);
+
+        assert_eq!(by_target[OTHER_TARGET_ID].len(), 1);
+        assert_eq!(by_target[OTHER_TARGET_ID][0].session_id, other.session_id);
+        assert_eq!(
+            by_target[OTHER_TARGET_ID][0].credentials[0].credential.username,
+            "user1"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_connections_by_target_skips_connections_without_credentials() {
+        let sut = DefaultConnectionManager::new(create_boundary_client());
+
+        sut.connect(TARGET_ID, 8080).await.unwrap();
+
+        assert!(
+            sut.connections_by_target().is_empty(),
+            "Connections without credentials should not be reported"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_connections_by_target_drops_stopped_connection() {
+        let sut = DefaultConnectionManager::new(create_boundary_client_with_credentials());
+
+        let response = sut.connect(TARGET_ID, 8080).await.unwrap();
+        assert_eq!(sut.connections_by_target()[TARGET_ID].len(), 1);
+
+        sut.stop(&response.session_id).await.unwrap();
+
+        assert!(
+            sut.connections_by_target().is_empty(),
+            "A stopped connection should no longer be reported"
+        );
     }
 }

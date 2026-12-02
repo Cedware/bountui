@@ -1,21 +1,19 @@
 mod boundary;
 mod bountui;
-pub mod event_ext;
-mod util;
 mod cross_term;
-#[cfg(test)]
-mod mock;
+pub mod event_ext;
+mod updater;
+mod util;
 
-use crate::boundary::ApiClient;
+use crate::bountui::auth_cache::{AuthCache, KeyringAuthCache, NoopAuthCache};
 use crate::bountui::{BountuiApp, UserInputsPath};
-use crate::cross_term::receive_cross_term_events;
-use crate::util::clipboard::{ClipboardAccess, ArboardClipboard, BrokenClipboard};
+use crate::util::clipboard::{ArboardClipboard, BrokenClipboard, ClipboardAccess};
+use anyhow::Context;
+use flexi_logger::LoggerHandle;
+use log::error;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use flexi_logger::LoggerHandle;
-use anyhow::Context;
-use log::error;
 
 fn init_logger() -> anyhow::Result<LoggerHandle> {
     // Initialize logging with flexi_logger
@@ -62,26 +60,57 @@ fn init_logger() -> anyhow::Result<LoggerHandle> {
     Ok(handle)
 }
 
-#[tokio::main]
-async fn main() {
+fn print_usage() {
+    println!(
+        "bountui {}\n\
+         A Terminal UI for HashiCorp Boundary\n\
+         \n\
+         Usage:\n\
+         \x20 bountui              Start the TUI\n\
+         \x20 bountui --version    Print the version\n\
+         \x20 bountui --help       Print this help",
+        updater::current_version()
+    );
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None => {}
+        Some("--version") | Some("-V") => {
+            println!("bountui {}", updater::current_version());
+            return;
+        }
+        Some("--help") | Some("-h") => {
+            print_usage();
+            return;
+        }
+        Some(arg) => {
+            eprintln!("Unknown argument: {arg}\n");
+            print_usage();
+            std::process::exit(2);
+        }
+    }
+
     if let Err(e) = init_logger() {
         eprintln!("{}", e);
         std::process::exit(1);
     }
-    let boundary_client = boundary::CliClient::default();
-    let connection_manager = bountui::connection_manager::DefaultConnectionManager::new(boundary_client.clone());
-    let auth_result = match boundary_client.authenticate().await {
-        Ok(res) => res,
+
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
         Err(e) => {
-            error!("Authentication failed: {}", e);
-            eprintln!("Error: Authentication failed. Check logs for details.\nReason: {}", e);
+            eprintln!("Failed to create tokio runtime: {}", e);
             std::process::exit(1);
         }
     };
+    runtime.block_on(run_app());
+}
 
-    //This is safe because this is the only place we set the environment variable
-    unsafe { env::set_var("BOUNDARY_TOKEN", auth_result.attributes.token) };
-
+async fn run_app() {
+    let boundary_client = boundary::CliClient::default();
+    let connection_manager =
+        bountui::connection_manager::DefaultConnectionManager::new(boundary_client.clone());
 
     let user_inputs_path_buf = home::home_dir().map(|mut path| {
         path.push(".bountui");
@@ -94,23 +123,34 @@ async fn main() {
         None
     };
 
-    let cross_term_event_rx = receive_cross_term_events();
-
     let clipboard: Box<dyn ClipboardAccess> = match ArboardClipboard::new() {
         Ok(c) => Box::new(c),
         Err(e) => {
-            error!("Failed to initialize clipboard: {}. Using BrokenArboardClipboard fallback.", e);
+            error!(
+                "Failed to initialize clipboard: {}. Using BrokenArboardClipboard fallback.",
+                e
+            );
             Box::new(BrokenClipboard::new(e))
+        }
+    };
+
+    let auth_cache: Box<dyn AuthCache> = match KeyringAuthCache::new() {
+        Some(cache) => {
+            log::info!("Keyring backend is available — auth token caching enabled.");
+            Box::new(cache)
+        }
+        None => {
+            log::info!("Keyring backend is not available — auth token caching disabled.");
+            Box::new(NoopAuthCache)
         }
     };
 
     let mut app = BountuiApp::new(
         boundary_client,
-        auth_result.attributes.user_id,
         connection_manager,
         user_inputs_path,
-        cross_term_event_rx,
         clipboard,
-    ).await;
+        auth_cache,
+    );
     let _ = app.run().await;
 }
