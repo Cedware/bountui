@@ -408,13 +408,6 @@ where
     }
 
     pub fn view(&mut self, frame: &mut Frame) {
-        if let Some((title, message)) = &self.alert {
-            frame.render_widget(
-                widgets::Alert::new(title.to_string(), message.to_string()),
-                frame.area(),
-            );
-        }
-
         let layout_constraints = match self.navigation_input {
             Some(_) => {
                 vec![Constraint::Length(3), Constraint::Fill(1)]
@@ -459,6 +452,14 @@ where
 
         // Render toasts overlaying the content at the bottom
         self.toaster.view(frame);
+
+        // Alerts must be drawn after the page so the login screen cannot cover them.
+        if let Some((title, message)) = &self.alert {
+            frame.render_widget(
+                widgets::Alert::new(title.to_string(), message.to_string()),
+                frame.area(),
+            );
+        }
 
         // The update dialog is modal and stays on top of everything else.
         if let Some(update_dialog) = &self.update_dialog {
@@ -856,6 +857,20 @@ mod tests {
 
         assert!(matches!(app.page, Page::Login(_)));
         assert!(app.alert.is_some(), "Expected authentication failure alert");
+
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.view(frame)).unwrap();
+        let content: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(content.contains("Authentication failed"), "{content}");
+        assert!(content.contains("Reason: 401: denied"), "{content}");
+        assert!(content.contains("Ok"), "{content}");
     }
 
     #[tokio::test]

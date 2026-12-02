@@ -17,9 +17,15 @@ pub struct ApiError {
 }
 
 #[derive(Serialize, Deserialize, Debug)]
-pub struct ErrorResponse {
-    pub status_code: u16,
-    pub api_error: ApiError,
+#[serde(untagged)]
+pub enum ErrorResponse {
+    Cli {
+        error: String,
+    },
+    Api {
+        status_code: u16,
+        api_error: ApiError,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
